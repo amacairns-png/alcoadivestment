@@ -436,7 +436,7 @@
         <div class="field">
           <label for="ld1">Legal Day 1 (LD1) &mdash; TSA Start Date</label>
           <input type="date" id="ld1" value="2027-04-01" />
-          <div class="hint">The date the Transition Services Agreement becomes effective. Drives the billing period start and CPI escalation schedule.</div>
+          <div class="hint">The date the Transition Services Agreement becomes effective.</div>
         </div>
         <div class="field">
           <label for="t4c">T4C Notice Date</label>
@@ -549,11 +549,23 @@ const PENALTY_RATE   = 0.10;
 const CREDIT_MONTHS  = 3;
 const NOTICE_DAYS    = 30;
 const CONTRACT_START = new Date(2027, 2, 31); // 31 March 2027 (month is 0-indexed)
+const CONTRACT_END   = new Date(2029, 5, 30); // 30 June 2029 (month is 0-indexed)
+
+const TOTAL_CONTRACT_DAYS = Math.round((CONTRACT_END - CONTRACT_START) / 86400000) + 1;
+const FLAT_DAILY_RATE     = TCV / TOTAL_CONTRACT_DAYS;
 
 const MONTHLY_YR1  = TCV / DURATION;
 const MONTHLY_YR2  = MONTHLY_YR1 * (1 + CPI_RATE);
 const MONTHLY_YR3  = MONTHLY_YR2 * (1 + CPI_RATE);
 const CREDIT       = CREDIT_MONTHS * MONTHLY_YR1;
+
+// Fixed daily rates per CPI year based on actual days in each year band
+const DAYS_YR1     = 366; // 31 Mar 2027 – 30 Mar 2028 (leap year: Feb 2028)
+const DAYS_YR2     = 365; // 31 Mar 2028 – 30 Mar 2029
+const DAYS_YR3     = 91;  // 31 Mar 2029 – 30 Jun 2029 (Apr 30 + May 31 + Jun 30)
+const DAILY_YR1    = (MONTHLY_YR1 * 12) / DAYS_YR1;
+const DAILY_YR2    = (MONTHLY_YR2 * 12) / DAYS_YR2;
+const DAILY_YR3    = (MONTHLY_YR3 *  3) / DAYS_YR3;
 
 // ── Date helpers ───────────────────────────────────────────────────────────
 function addMonths(d, n) {
@@ -599,10 +611,10 @@ function monthlyRate(monthIndexFromContractStart) {
 // ── Core calculation (daily rate) ─────────────────────────────────────────
 function calculate(ld1, t4cNotice) {
   const termination = addDays(t4cNotice, NOTICE_DAYS);
-  const contractEnd = addMonths(ld1, DURATION);
+  const contractEnd = CONTRACT_END;
   const totalDaysElapsed = Math.round((termination - CONTRACT_START) / 86400000);
 
-  // Walk period by period from ld1, billing to the day
+  // Walk period by period from CONTRACT_START, billing to the day
   let totalFees     = 0;
   let totalFeesFlat = 0; // flat (no CPI) — used for remaining TCV
   let completeMonths = 0;
@@ -614,30 +626,25 @@ function calculate(ld1, t4cNotice) {
   let cumulativeFlat = 0;
 
   for (let i = 1; i <= DURATION; i++) {
-    const periodStart  = addMonths(ld1, i - 1);
-    const periodEnd    = addMonths(ld1, i);
+    const periodStart  = addMonths(CONTRACT_START, i - 1);
+    const periodEnd    = addMonths(CONTRACT_START, i);
     const daysInPeriod = Math.round((periodEnd - periodStart) / 86400000);
-    // CPI band from CONTRACT_START, not LD1
-    const monthsFromContractStart = (periodStart.getFullYear() - CONTRACT_START.getFullYear()) * 12
-      + (periodStart.getMonth() - CONTRACT_START.getMonth()) + 1;
-    const rate         = monthlyRate(monthsFromContractStart);
-    const dailyRate    = rate / daysInPeriod;
-    const dailyFlat    = MONTHLY_YR1 / daysInPeriod;
+    const rate         = monthlyRate(i);
 
     let monthFees, monthFlat, isFull, daysUsed;
 
     if (termination >= periodEnd) {
       // Full month
       monthFees = rate;
-      monthFlat = MONTHLY_YR1;
+      monthFlat = daysInPeriod * FLAT_DAILY_RATE;
       isFull    = true;
       daysUsed  = daysInPeriod;
       completeMonths++;
     } else if (termination > periodStart) {
-      // Partial month
+      // Partial month — pro-rata fraction of monthly rate
       daysUsed  = Math.round((termination - periodStart) / 86400000);
-      monthFees = daysUsed * dailyRate;
-      monthFlat = daysUsed * dailyFlat;
+      monthFees = (daysUsed / daysInPeriod) * rate;
+      monthFlat = daysUsed * FLAT_DAILY_RATE;
       isFull    = false;
       partialDays        = daysUsed;
       partialDaysInMonth = daysInPeriod;
@@ -647,25 +654,22 @@ function calculate(ld1, t4cNotice) {
       cumulativeFlat += monthFlat;
       schedule.push({
         month: i, start: periodStart, end: addDays(periodEnd, -1),
-        rate, daysInPeriod, daysUsed, isFull, dailyRate,
+        rate, daysInPeriod, daysUsed, isFull,
         monthFees, cumulativeFees,
         remaining: TCV - cumulativeFlat,
         isTerminated: true, isPast: false
       });
       // Remaining months shown as future
       for (let j = i + 1; j <= DURATION; j++) {
-        const s = addMonths(ld1, j - 1);
-        const e = addMonths(ld1, j);
+        const s = addMonths(CONTRACT_START, j - 1);
+        const e = addMonths(CONTRACT_START, j);
         const d = Math.round((e - s) / 86400000);
-        const mcs = (s.getFullYear() - CONTRACT_START.getFullYear()) * 12
-          + (s.getMonth() - CONTRACT_START.getMonth()) + 1;
-        const r = monthlyRate(mcs);
-        const dr = r / d;
+        const r = monthlyRate(j);
         cumulativeFees += r;
         cumulativeFlat += MONTHLY_YR1;
         schedule.push({
           month: j, start: s, end: addDays(e, -1),
-          rate: r, daysInPeriod: d, daysUsed: d, isFull: true, dailyRate: dr,
+          rate: r, daysInPeriod: d, daysUsed: d, isFull: true,
           monthFees: r, cumulativeFees,
           remaining: TCV - cumulativeFlat,
           isTerminated: false, isPast: true
@@ -682,21 +686,23 @@ function calculate(ld1, t4cNotice) {
     cumulativeFlat += monthFlat;
     schedule.push({
       month: i, start: periodStart, end: addDays(periodEnd, -1),
-      rate, daysInPeriod, daysUsed, isFull, dailyRate,
+      rate, daysInPeriod, daysUsed, isFull,
       monthFees, cumulativeFees,
       remaining: TCV - cumulativeFlat,
       isTerminated: false, isPast: false
     });
   }
 
-  const remainingTCV = TCV - totalFeesFlat;
-  const penalty      = remainingTCV * PENALTY_RATE;
-  const totalCost    = totalFees - CREDIT + penalty;  // Fees - Credit + Penalty
+  const remainingDays = Math.round((CONTRACT_END - termination) / 86400000);
+  const remainingTCV  = remainingDays * FLAT_DAILY_RATE;
+  const remainingDailyRate = FLAT_DAILY_RATE;
+  const penalty       = remainingTCV * PENALTY_RATE;
+  const totalCost     = totalFees - CREDIT + penalty;  // Fees - Credit + Penalty
 
   return {
     termination, contractEnd,
     totalDaysElapsed, completeMonths, partialDays, partialDaysInMonth,
-    totalFees, remainingTCV, penalty, totalCost,
+    totalFees, remainingTCV, remainingDays, remainingDailyRate, penalty, totalCost,
     schedule
   };
 }
@@ -716,8 +722,7 @@ function update() {
 
   // Derived: contract end
   if (ld1) {
-    const end = addMonths(ld1, DURATION);
-    endEl.textContent = fmtDate(end);
+    endEl.textContent = fmtDate(CONTRACT_END);
     endEl.className = 'value';
   } else {
     endEl.textContent = 'Select LD1';
@@ -755,9 +760,8 @@ function update() {
     return;
   }
 
-  const contractEnd = addMonths(ld1, DURATION);
-  if (t4c > contractEnd) {
-    banner.textContent = 'T4C Notice Date is after the contract end date (' + fmtDate(contractEnd) + '). A contract extension is required';
+  if (t4c > CONTRACT_END) {
+    banner.textContent = 'T4C Notice Date is after the contract end date (' + fmtDate(CONTRACT_END) + '). A contract extension is required';
     banner.className = 'banner danger visible';
     document.getElementById('results-placeholder').style.display = '';
     document.getElementById('results-content').style.display = 'none';
@@ -779,42 +783,40 @@ function update() {
   document.getElementById('results-placeholder').style.display = 'none';
   document.getElementById('results-content').style.display = '';
 
-  // Build a per-day breakdown description — always from LD1 to termination date
+  // Build subscription fees description — months at monthly rate + partial month fraction
   const billedRows = r.schedule.filter(row => !row.isPast);
   let daysDesc = '';
-  if (billedRows.length === 1) {
-    const row = billedRows[0];
-    daysDesc = r.totalDaysElapsed + ' days (' + fmtDate(CONTRACT_START) + ' to ' + fmtDate(r.termination) + ') &times; ' + fmtAUD(row.dailyRate) + '/day';
-  } else {
-    // Multiple months — show day segments per CPI year
-    const yr1Rows = billedRows.filter(x => x.month <= 12);
-    const yr2Rows = billedRows.filter(x => x.month > 12 && x.month <= 24);
-    const yr3Rows = billedRows.filter(x => x.month > 24);
-    const yr1Days = yr1Rows.reduce((s, x) => s + x.daysUsed, 0);
-    const yr2Days = yr2Rows.reduce((s, x) => s + x.daysUsed, 0);
-    const yr3Days = yr3Rows.reduce((s, x) => s + x.daysUsed, 0);
-    const parts = [];
-    if (yr1Days > 0) {
-      const avgDaily = yr1Rows.reduce((s, x) => s + x.monthFees, 0) / yr1Days;
-      parts.push(yr1Days + ' days &times; ' + fmtAUD(avgDaily) + '/day (Yr1)');
+  const parts = [];
+
+  const yr1Rows = billedRows.filter(x => x.month <= 12);
+  const yr2Rows = billedRows.filter(x => x.month > 12 && x.month <= 24);
+  const yr3Rows = billedRows.filter(x => x.month > 24);
+
+  function descRows(rows, label) {
+    if (rows.length === 0) return;
+    const fullMonths = rows.filter(x => x.isFull).length;
+    const partial    = rows.find(x => !x.isFull);
+    if (fullMonths > 0) {
+      parts.push(fullMonths + ' month' + (fullMonths > 1 ? 's' : '') + ' &times; ' + fmtAUD(rows[0].rate) + '/month' + label);
     }
-    if (yr2Days > 0) {
-      const avgDaily = yr2Rows.reduce((s, x) => s + x.monthFees, 0) / yr2Days;
-      parts.push(yr2Days + ' days &times; ' + fmtAUD(avgDaily) + '/day <span class="cpi-badge">+3.3% CPI</span>');
+    if (partial) {
+      parts.push('(' + partial.daysUsed + '/' + partial.daysInPeriod + ' days) &times; ' + fmtAUD(partial.rate) + '/month' + label);
     }
-    if (yr3Days > 0) {
-      const avgDaily = yr3Rows.reduce((s, x) => s + x.monthFees, 0) / yr3Days;
-      parts.push(yr3Days + ' days &times; ' + fmtAUD(avgDaily) + '/day <span class="cpi-badge">+3.3% CPI&#178;</span>');
-    }
-    daysDesc = r.totalDaysElapsed + ' days (' + fmtDate(CONTRACT_START) + ' to ' + fmtDate(r.termination) + '): ' + parts.join(' + ');
   }
+
+  descRows(yr1Rows, ' (Yr1)');
+  descRows(yr2Rows, ' <span class="cpi-badge">+3.3% CPI</span>');
+  descRows(yr3Rows, ' <span class="cpi-badge">+3.3% CPI&#178;</span>');
+
+  daysDesc = parts.join(' + ');
 
   document.getElementById('r-days-label').innerHTML = daysDesc;
   document.getElementById('r-fees').textContent = fmtAUD(r.totalFees);
   document.getElementById('r-total-fees').textContent = fmtAUD(r.totalFees);
   document.getElementById('r-credit').textContent = '(' + fmtAUD(CREDIT) + ')';
   document.getElementById('r-remaining-label').textContent =
-    'Remaining TCV at termination (' + fmtDate(r.termination) + ')';
+    'Remaining TCV at termination (' + fmtDate(r.termination) + ') — ' +
+    r.remainingDays + ' days remaining × ' + fmtAUD(r.remainingDailyRate) + '/day';
   document.getElementById('r-remaining').textContent = fmtAUD(r.remainingTCV);
   document.getElementById('r-penalty').textContent = fmtAUD(r.penalty);
   document.getElementById('r-total').textContent = fmtAUD(r.totalCost);
@@ -839,8 +841,7 @@ function buildSchedule(schedule) {
       ? fmtAUD(row.rate) + cpiTag
       : fmtAUD(row.rate) + cpiTag +
         '<br><span style="font-size:.7rem;color:var(--muted);">' +
-        row.daysUsed + '/' + row.daysInPeriod + ' days &times; ' +
-        fmtAUD(row.rate / row.daysInPeriod) + '/day</span>';
+        row.daysUsed + '/' + row.daysInPeriod + ' days pro-rata</span>';
 
     tr.innerHTML =
       '<td>' + row.month + '</td>' +
